@@ -1,8 +1,7 @@
-
 data.sqlite
+identifier.sqlite
+indexer-api
+.env
 
 db.sql
-
 seed.sql
-
-indexer-api

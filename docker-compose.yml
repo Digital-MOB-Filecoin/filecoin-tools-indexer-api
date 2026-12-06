@@ -1,0 +1,10 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    volumes:
+      - ${DATA_DIR}:/data
+    environment:
+      - DB_PATH=/data/data.sqlite
+    restart: unless-stopped
