@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	dbPath := "data.sqlite"
+	dbPath := "./data/data.sqlite"
 	if v := os.Getenv("DB_PATH"); v != "" {
 		dbPath = v
 	}
@@ -132,7 +132,8 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 // list_piece_digests is always joined so callers can filter on lpd.piece_hex_digest.
 // Append WHERE / ORDER BY / LIMIT to complete any query.
 // Column order: actor_id, sector_id, piece_hex_digest, lifecycle_id, proving_state,
-//               deadline_idx, scheduled_expiry_epoch, kib_power, afil_pledge, lifecycle_epoch
+//
+//	deadline_idx, scheduled_expiry_epoch, kib_power, afil_pledge, lifecycle_epoch
 const sectorBase = `
 WITH latest_lc AS (
     SELECT actor_id, sector_id, MAX(event_epoch) AS epoch
@@ -172,16 +173,19 @@ LEFT JOIN log_sector_post lsp
     AND lsp.event_epoch = lp.epoch`
 
 func handleRecentSectors(db *sql.DB) http.HandlerFunc {
-	const query = sectorBase + `
-ORDER BY lifecycle_epoch DESC, lsl.actor_id DESC
-LIMIT ? OFFSET ?`
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		limit, offset, err := parsePagination(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		aliveClause := ""
+		if !parseIncludeInactive(r) {
+			aliveClause = "\nWHERE lsl.lifecycle_id > 0"
+		}
+		query := sectorBase + aliveClause + `
+ORDER BY lifecycle_epoch DESC, lsl.actor_id DESC
+LIMIT ? OFFSET ?`
 		rows, err := db.QueryContext(r.Context(), query, limit, offset)
 		if err != nil {
 			internalErr(w, "query failed", err)
@@ -197,11 +201,6 @@ LIMIT ? OFFSET ?`
 }
 
 func handleSectorsByPieceCID(db *sql.DB) http.HandlerFunc {
-	const query = sectorBase + `
-WHERE lpd.piece_hex_digest = ?
-ORDER BY lsl.actor_id, lsl.sector_id
-LIMIT ? OFFSET ?`
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		digest, err := parsePieceCIDHexDigest(r.PathValue("piece_cid"))
 		if err != nil {
@@ -213,6 +212,14 @@ LIMIT ? OFFSET ?`
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		aliveClause := ""
+		if !parseIncludeInactive(r) {
+			aliveClause = "\nAND lsl.lifecycle_id > 0"
+		}
+		query := sectorBase + `
+WHERE lpd.piece_hex_digest = ?` + aliveClause + `
+ORDER BY lsl.actor_id, lsl.sector_id
+LIMIT ? OFFSET ?`
 		rows, err := db.QueryContext(r.Context(), query, digest, limit, offset)
 		if err != nil {
 			internalErr(w, "query failed", err)
@@ -228,11 +235,6 @@ LIMIT ? OFFSET ?`
 }
 
 func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
-	const query = sectorBase + `
-WHERE lsl.actor_id = ?
-ORDER BY lsl.sector_id
-LIMIT ? OFFSET ?`
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		providerID, err := pathInt64(r, "provider_id")
 		if err != nil {
@@ -244,6 +246,14 @@ LIMIT ? OFFSET ?`
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		aliveClause := ""
+		if !parseIncludeInactive(r) {
+			aliveClause = "\nAND lsl.lifecycle_id > 0"
+		}
+		query := sectorBase + `
+WHERE lsl.actor_id = ?` + aliveClause + `
+ORDER BY lsl.sector_id
+LIMIT ? OFFSET ?`
 		rows, err := db.QueryContext(r.Context(), query, providerID, limit, offset)
 		if err != nil {
 			internalErr(w, "query failed", err)
@@ -397,6 +407,10 @@ func parsePieceCIDHexDigest(cidStr string) (string, error) {
 		return "", errors.New("cannot decode multihash: " + err.Error())
 	}
 	return strings.ToUpper(hex.EncodeToString(decoded.Digest)), nil
+}
+
+func parseIncludeInactive(r *http.Request) bool {
+	return r.URL.Query().Get("include_inactive") == "true"
 }
 
 // parsePagination reads ?limit and ?offset from the request. Limit defaults to 30, max 100.
