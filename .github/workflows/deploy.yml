@@ -43,4 +43,5 @@ jobs:
             git reset --hard $GITHUB_SHA
             docker compose up -d --build
             docker image prune -f --filter label=project=filecoin-api-new
-            curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health"
+            curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080/health
+            curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://127.0.0.1:8081/health"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,7 @@ import (
 )
 
 func main() {
-	dbPath := "./data/data.sqlite"
+	dbPath := "./data/calibnet/data.sqlite"
 	if v := os.Getenv("DB_PATH"); v != "" {
 		dbPath = v
 	}
@@ -38,11 +39,10 @@ func main() {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /types", handleTypes(db))
-	mux.HandleFunc("GET /sectors/recent", handleRecentSectors(db))
+	mux.HandleFunc("GET /providers", handleProviders(db))
+	mux.HandleFunc("GET /providers/{provider_id}", handleProviderByID(db))
 	mux.HandleFunc("GET /sectors/by-piece/{piece_cid}", handleSectorsByPieceCID(db))
-	mux.HandleFunc("GET /providers/{provider_id}/sectors", handleSectorsByProvider(db))
 	mux.HandleFunc("GET /providers/{provider_id}/sectors/{sector_id}", handleSectorByProviderAndID(db))
-	mux.HandleFunc("GET /sectors/by-piece/{piece_cid}/providers/{provider_id}/{sector_id}", handleSectorByProviderIDAndPiece(db))
 
 	addr := ":8080"
 	if v := os.Getenv("ADDR"); v != "" {
@@ -128,75 +128,65 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 	}
 }
 
-// sectorBase is the CTE that derives current sector state from the log tables.
-// list_piece_digests is always joined so callers can filter on lpd.piece_hex_digest.
-// Append WHERE / ORDER BY / LIMIT to complete any query.
-// Column order: actor_id, sector_id, piece_hex_digest, lifecycle_id, proving_state,
-//
-//	deadline_idx, scheduled_expiry_epoch, kib_power, afil_pledge, lifecycle_epoch
-const sectorBase = `
-WITH latest_lc AS (
-    SELECT actor_id, sector_id, MAX(event_epoch) AS epoch
-    FROM log_sector_lifecycle
-    GROUP BY actor_id, sector_id
-),
-latest_post AS (
-    SELECT actor_id, sector_id, MAX(event_epoch) AS epoch
-    FROM log_sector_post
-    GROUP BY actor_id, sector_id
-)
-SELECT
-    lsl.actor_id,
-    lsl.sector_id,
-    lpd.piece_hex_digest,
-    lpd.piece_log2_size,
-    lsl.lifecycle_id,
-    COALESCE(lsp.proving_state, 0) AS proving_state,
-    lsl.deadline_idx,
-    lsl.scheduled_expiry_epoch,
-    lsl.kib_power,
-    lsl.afil_pledge,
-    lsl.event_epoch                AS lifecycle_epoch
-FROM log_sector_lifecycle lsl
-JOIN list_piece_digests lpd
-    ON  lpd.piece_id  = lsl.piece_id
-JOIN latest_lc llc
-    ON  llc.actor_id  = lsl.actor_id
-    AND llc.sector_id = lsl.sector_id
-    AND llc.epoch     = lsl.event_epoch
-LEFT JOIN latest_post lp
-    ON  lp.actor_id  = lsl.actor_id
-    AND lp.sector_id = lsl.sector_id
-LEFT JOIN log_sector_post lsp
-    ON  lsp.actor_id    = lp.actor_id
-    AND lsp.sector_id   = lp.sector_id
-    AND lsp.event_epoch = lp.epoch`
+func handleProviders(db *sql.DB) http.HandlerFunc {
+	const query = `
+SELECT actor_id, owner_id, beneficiary_id, worker_id,
+       post_cycle_offset_epochs, sectors_per_f04, kib_power_per_f04,
+       afil_precommit, afil_pledge, afil_vesting, afil_fee_debt
+FROM curstate_miners
+ORDER BY actor_id
+LIMIT ? OFFSET ?`
 
-func handleRecentSectors(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		limit, offset, err := parsePagination(r)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		aliveClause := ""
-		if !parseIncludeInactive(r) {
-			aliveClause = "\nWHERE lsl.lifecycle_id > 0"
-		}
-		query := sectorBase + aliveClause + `
-ORDER BY lifecycle_epoch DESC, lsl.actor_id DESC
-LIMIT ? OFFSET ?`
 		rows, err := db.QueryContext(r.Context(), query, limit, offset)
 		if err != nil {
 			internalErr(w, "query failed", err)
 			return
 		}
 		defer rows.Close()
-		sectors := scanSectors(w, rows)
-		if sectors == nil {
+		miners := make([]CurstateMiner, 0)
+		for rows.Next() {
+			var m CurstateMiner
+			if err := rows.Scan(
+				&m.ActorID, &m.OwnerID, &m.BeneficiaryID, &m.WorkerID,
+				&m.PostCycleOffsetEpochs, &m.SectorsPerF04, &m.KibPowerPerF04,
+				&m.AfilPrecommit, &m.AfilPledge, &m.AfilVesting, &m.AfilFeeDebt,
+			); err != nil {
+				internalErr(w, "scan failed", err)
+				return
+			}
+			miners = append(miners, m)
+		}
+		if err := rows.Err(); err != nil {
+			internalErr(w, "rows error", err)
 			return
 		}
-		writeJSON(w, Page[Sector]{Data: sectors, Limit: limit, Offset: offset})
+		writeJSON(w, Page[CurstateMiner]{Data: miners, Limit: limit, Offset: offset})
+	}
+}
+
+func handleProviderByID(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		providerID, err := pathInt64(r, "provider_id")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		miner, err := queryMiner(r.Context(), db, providerID)
+		if err != nil {
+			internalErr(w, "miner query failed", err)
+			return
+		}
+		if miner == nil {
+			http.Error(w, "provider not found", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, miner)
 	}
 }
 
@@ -212,66 +202,70 @@ func handleSectorsByPieceCID(db *sql.DB) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		aliveClause := ""
-		if !parseIncludeInactive(r) {
-			aliveClause = "\nAND lsl.lifecycle_id > 0"
-		}
-		query := sectorBase + `
-WHERE lpd.piece_hex_digest = ?` + aliveClause + `
-ORDER BY lsl.actor_id, lsl.sector_id
-LIMIT ? OFFSET ?`
-		rows, err := db.QueryContext(r.Context(), query, digest, limit, offset)
-		if err != nil {
-			internalErr(w, "query failed", err)
-			return
-		}
-		defer rows.Close()
-		sectors := scanSectors(w, rows)
-		if sectors == nil {
-			return
-		}
-		writeJSON(w, Page[Sector]{Data: sectors, Limit: limit, Offset: offset})
-	}
-}
+		ctx := r.Context()
 
-func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		providerID, err := pathInt64(r, "provider_id")
+		// 1. Resolve hex digest → piece_id (UNIQUE index on piece_hex_digest)
+		var pieceID int64
+		err = db.QueryRowContext(ctx,
+			`SELECT piece_id FROM list_piece_digests WHERE piece_hex_digest = ?`, digest,
+		).Scan(&pieceID)
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, Page[Sector]{Data: []Sector{}, Limit: limit, Offset: offset})
+			return
+		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			internalErr(w, "piece lookup failed", err)
 			return
 		}
-		limit, offset, err := parsePagination(r)
+
+		// 2. Get paginated (actor_id, sector_id) pairs for this piece (idx_lsl_piece_id)
+		rows, err := db.QueryContext(ctx,
+			`SELECT DISTINCT actor_id, sector_id FROM log_sector_lifecycle
+			 WHERE piece_id = ? ORDER BY actor_id, sector_id LIMIT ? OFFSET ?`,
+			pieceID, limit, offset)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			internalErr(w, "pairs lookup failed", err)
 			return
 		}
-		aliveClause := ""
-		if !parseIncludeInactive(r) {
-			aliveClause = "\nAND lsl.lifecycle_id > 0"
+		type pair struct{ actorID, sectorID int64 }
+		var pairs []pair
+		for rows.Next() {
+			var p pair
+			if err := rows.Scan(&p.actorID, &p.sectorID); err != nil {
+				rows.Close()
+				internalErr(w, "scan failed", err)
+				return
+			}
+			pairs = append(pairs, p)
 		}
-		query := sectorBase + `
-WHERE lsl.actor_id = ?` + aliveClause + `
-ORDER BY lsl.sector_id
-LIMIT ? OFFSET ?`
-		rows, err := db.QueryContext(r.Context(), query, providerID, limit, offset)
-		if err != nil {
-			internalErr(w, "query failed", err)
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			internalErr(w, "rows error", err)
 			return
 		}
-		defer rows.Close()
-		sectors := scanSectors(w, rows)
-		if sectors == nil {
-			return
+
+		// 3. Fetch each sector via PK lookups
+		includeInactive := parseIncludeInactive(r)
+		sectors := make([]Sector, 0, len(pairs))
+		for _, p := range pairs {
+			s, err := fetchSector(ctx, db, p.actorID, p.sectorID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				internalErr(w, "sector fetch failed", err)
+				return
+			}
+			if !includeInactive && !s.IsAlive {
+				continue
+			}
+			sectors = append(sectors, s)
 		}
 		writeJSON(w, Page[Sector]{Data: sectors, Limit: limit, Offset: offset})
 	}
 }
 
 func handleSectorByProviderAndID(db *sql.DB) http.HandlerFunc {
-	const query = sectorBase + `
-WHERE lsl.actor_id = ? AND lsl.sector_id = ?`
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		providerID, err := pathInt64(r, "provider_id")
 		if err != nil {
@@ -283,7 +277,8 @@ WHERE lsl.actor_id = ? AND lsl.sector_id = ?`
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		s, err := scanSector(db.QueryRowContext(r.Context(), query, providerID, sectorID))
+		ctx := r.Context()
+		s, err := fetchSector(ctx, db, providerID, sectorID)
 		if errors.Is(err, sql.ErrNoRows) {
 			http.Error(w, "sector not found", http.StatusNotFound)
 			return
@@ -292,73 +287,85 @@ WHERE lsl.actor_id = ? AND lsl.sector_id = ?`
 			internalErr(w, "query failed", err)
 			return
 		}
-		writeJSON(w, s)
+		miner, err := queryMiner(ctx, db, providerID)
+		if err != nil {
+			internalErr(w, "miner query failed", err)
+			return
+		}
+		writeJSON(w, ProviderSectorResponse{Provider: miner, Sector: s})
 	}
 }
 
-func handleSectorByProviderIDAndPiece(db *sql.DB) http.HandlerFunc {
-	const query = sectorBase + `
-WHERE lpd.piece_hex_digest = ? AND lsl.actor_id = ? AND lsl.sector_id = ?`
-
-	return func(w http.ResponseWriter, r *http.Request) {
-		digest, err := parsePieceCIDHexDigest(r.PathValue("piece_cid"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		providerID, err := pathInt64(r, "provider_id")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		sectorID, err := pathInt64(r, "sector_id")
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		s, err := scanSector(db.QueryRowContext(r.Context(), query, digest, providerID, sectorID))
-		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "sector not found", http.StatusNotFound)
-			return
-		}
-		if err != nil {
-			internalErr(w, "query failed", err)
-			return
-		}
-		writeJSON(w, s)
+func queryMiner(ctx context.Context, db *sql.DB, actorID int64) (*CurstateMiner, error) {
+	row := db.QueryRowContext(ctx, `
+		SELECT actor_id, owner_id, beneficiary_id, worker_id,
+		       post_cycle_offset_epochs, sectors_per_f04, kib_power_per_f04,
+		       afil_precommit, afil_pledge, afil_vesting, afil_fee_debt
+		FROM curstate_miners WHERE actor_id = ?`, actorID)
+	var m CurstateMiner
+	err := row.Scan(
+		&m.ActorID, &m.OwnerID, &m.BeneficiaryID, &m.WorkerID,
+		&m.PostCycleOffsetEpochs, &m.SectorsPerF04, &m.KibPowerPerF04,
+		&m.AfilPrecommit, &m.AfilPledge, &m.AfilVesting, &m.AfilFeeDebt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
-// rowScanner is satisfied by both *sql.Row and *sql.Rows.
-type rowScanner interface {
-	Scan(dest ...any) error
-}
+func fetchSector(ctx context.Context, db *sql.DB, actorID, sectorID int64) (Sector, error) {
+	s := Sector{ActorID: actorID, SectorID: sectorID}
 
-func scanSector(row rowScanner) (Sector, error) {
-	var s Sector
-	var hexDigest string
+	// Latest lifecycle event — PK prefix (actor_id, sector_id) + backward scan
+	var pieceID int64
 	var deadlineIdx sql.NullInt16
 	var scheduledExpiry sql.NullInt64
-	err := row.Scan(
-		&s.ActorID, &s.SectorID, &hexDigest, &s.PieceLog2Size,
-		&s.LifecycleID, &s.ProvingState,
-		&deadlineIdx,
-		&scheduledExpiry,
-		&s.KibPower, &s.AfilPledge,
-		&s.LifecycleEpoch,
-	)
+	err := db.QueryRowContext(ctx,
+		`SELECT piece_id, lifecycle_id, deadline_idx, scheduled_expiry_epoch,
+		        kib_power, afil_pledge, event_epoch
+		 FROM log_sector_lifecycle
+		 WHERE actor_id = ? AND sector_id = ?
+		 ORDER BY event_epoch DESC LIMIT 1`, actorID, sectorID,
+	).Scan(&pieceID, &s.LifecycleID, &deadlineIdx, &scheduledExpiry,
+		&s.KibPower, &s.AfilPledge, &s.LifecycleEpoch)
 	if err != nil {
 		return Sector{}, err
-	}
-	s.PieceCID, err = buildPieceCID(hexDigest)
-	if err != nil {
-		return Sector{}, fmt.Errorf("build piece CID: %w", err)
 	}
 	if deadlineIdx.Valid {
 		s.DeadlineIdx = &deadlineIdx.Int16
 	}
 	if scheduledExpiry.Valid {
-		s.ScheduledExpiryEpoch = &scheduledExpiry.Int64
+		v := scheduledExpiry.Int64
+		s.ScheduledExpiryEpoch = &v
+	}
+
+	// Latest post event — PK prefix; proving_state defaults to 0 if no rows
+	err = db.QueryRowContext(ctx,
+		`SELECT proving_state FROM log_sector_post
+		 WHERE actor_id = ? AND sector_id = ?
+		 ORDER BY event_epoch DESC LIMIT 1`, actorID, sectorID,
+	).Scan(&s.ProvingState)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Sector{}, err
+	}
+
+	// Piece digest — PK lookup
+	var hexDigest string
+	err = db.QueryRowContext(ctx,
+		`SELECT piece_id, piece_hex_digest, piece_log2_size
+		 FROM list_piece_digests WHERE piece_id = ?`, pieceID,
+	).Scan(&s.PieceID, &hexDigest, &s.PieceLog2Size)
+	if err != nil {
+		return Sector{}, err
+	}
+
+	s.PieceCID, err = buildPieceCID(hexDigest)
+	if err != nil {
+		return Sector{}, fmt.Errorf("build piece CID: %w", err)
 	}
 	s.IsAlive = s.LifecycleID > 0
 	s.IsProving = s.ProvingState > 0
@@ -376,23 +383,6 @@ func buildPieceCID(hexDigest string) (string, error) {
 		return "", fmt.Errorf("encode multihash: %w", err)
 	}
 	return cid.NewCidV1(0xf101, mh).String(), nil
-}
-
-func scanSectors(w http.ResponseWriter, rows *sql.Rows) []Sector {
-	sectors := make([]Sector, 0)
-	for rows.Next() {
-		s, err := scanSector(rows)
-		if err != nil {
-			internalErr(w, "scan failed", err)
-			return nil
-		}
-		sectors = append(sectors, s)
-	}
-	if err := rows.Err(); err != nil {
-		internalErr(w, "rows error", err)
-		return nil
-	}
-	return sectors
 }
 
 // parsePieceCIDHexDigest decodes a CID string and returns the digest as a

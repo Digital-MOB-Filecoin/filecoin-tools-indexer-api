@@ -84,6 +84,11 @@ type Types struct {
 	SectorLifecycleTypes []ListSectorLifecycleType `json:"sector_lifecycle_types"`
 }
 
+type ProviderSectorResponse struct {
+	Provider *CurstateMiner `json:"provider"`
+	Sector   Sector         `json:"sector"`
+}
+
 // Page is the paginated response wrapper for list endpoints.
 type Page[T any] struct {
 	Data   []T `json:"data"`
@@ -97,6 +102,7 @@ type Page[T any] struct {
 type Sector struct {
 	ActorID              int64  `json:"actor_id"`
 	SectorID             int64  `json:"sector_id"`
+	PieceID              int64  `json:"piece_id"`
 	PieceCID             string `json:"piece_cid"`
 	PieceLog2Size        int16  `json:"piece_log2_size"`
 	LifecycleID          int16  `json:"lifecycle_id"`

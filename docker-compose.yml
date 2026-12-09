@@ -1,10 +1,20 @@
 services:
-  api:
+  api-mainnet:
     build: .
     ports:
       - "8080:8080"
     volumes:
-      - ${DATA_DIR}:/data
+      - ${DATA_DIR_MAINNET}:/data
+    environment:
+      - DB_PATH=/data/data.sqlite
+    restart: unless-stopped
+
+  api-calibration:
+    build: .
+    ports:
+      - "8081:8080"
+    volumes:
+      - ${DATA_DIR_CALIBRATION}:/data
     environment:
       - DB_PATH=/data/data.sqlite
     restart: unless-stopped
