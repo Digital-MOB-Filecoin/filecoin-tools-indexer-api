@@ -38,6 +38,7 @@ func main() {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("GET /meta", handleMeta(db))
 	mux.HandleFunc("GET /types", handleTypes(db))
 	mux.HandleFunc("GET /providers", handleProviders(db))
 	mux.HandleFunc("GET /providers/{provider_id}", handleProviderByID(db))
@@ -50,6 +51,20 @@ func main() {
 	}
 	log.Printf("listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, corsMiddleware(mux)))
+}
+
+func handleMeta(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var curstate string
+		err := db.QueryRowContext(r.Context(),
+			`SELECT curstate FROM meta ORDER BY singleton_row DESC LIMIT 1`,
+		).Scan(&curstate)
+		if err != nil {
+			internalErr(w, "meta query failed", err)
+			return
+		}
+		writeJSON(w, json.RawMessage(curstate))
+	}
 }
 
 func handleTypes(db *sql.DB) http.HandlerFunc {
