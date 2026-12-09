@@ -134,7 +134,7 @@ SELECT actor_id, owner_id, beneficiary_id, worker_id,
        post_cycle_offset_epochs, sectors_per_f04, kib_power_per_f04,
        afil_precommit, afil_pledge, afil_vesting, afil_fee_debt
 FROM curstate_miners
-ORDER BY actor_id
+ORDER BY kib_power_per_f04 DESC, actor_id
 LIMIT ? OFFSET ?`
 
 	return func(w http.ResponseWriter, r *http.Request) {
