@@ -42,6 +42,7 @@ func main() {
 	mux.HandleFunc("GET /types", handleTypes(db))
 	mux.HandleFunc("GET /providers", handleProviders(db))
 	mux.HandleFunc("GET /providers/{provider_id}", handleProviderByID(db))
+	mux.HandleFunc("GET /providers/{provider_id}/sectors", handleSectorsByProvider(db))
 	mux.HandleFunc("GET /sectors/by-piece/{piece_cid}", handleSectorsByPieceCID(db))
 	mux.HandleFunc("GET /providers/{provider_id}/sectors/{sector_id}", handleSectorByProviderAndID(db))
 
@@ -202,6 +203,121 @@ func handleProviderByID(db *sql.DB) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, miner)
+	}
+}
+
+func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		providerID, err := pathInt64(r, "provider_id")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		limit, offset, err := parsePagination(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ctx := r.Context()
+
+		// Optional sector_id filter
+		var sectorIDFilter *int64
+		if v := r.URL.Query().Get("sector_id"); v != "" {
+			sid, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				http.Error(w, "sector_id must be an integer", http.StatusBadRequest)
+				return
+			}
+			sectorIDFilter = &sid
+		}
+
+		// Paginated distinct sector IDs — PK prefix scan on (actor_id, sector_id, event_epoch)
+		var rows *sql.Rows
+		if sectorIDFilter != nil {
+			rows, err = db.QueryContext(ctx,
+				`SELECT DISTINCT sector_id FROM log_sector_lifecycle
+				 WHERE actor_id = ? AND sector_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
+				providerID, *sectorIDFilter, limit, offset)
+		} else {
+			rows, err = db.QueryContext(ctx,
+				`SELECT DISTINCT sector_id FROM log_sector_lifecycle
+				 WHERE actor_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
+				providerID, limit, offset)
+		}
+		if err != nil {
+			internalErr(w, "sector list failed", err)
+			return
+		}
+		var sectorIDs []int64
+		for rows.Next() {
+			var sid int64
+			if err := rows.Scan(&sid); err != nil {
+				rows.Close()
+				internalErr(w, "scan failed", err)
+				return
+			}
+			sectorIDs = append(sectorIDs, sid)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			internalErr(w, "rows error", err)
+			return
+		}
+
+		// For each sector: latest lifecycle event + piece digest (no log_sector_post)
+		includeInactive := parseIncludeInactive(r)
+		sectors := make([]Sector, 0, len(sectorIDs))
+		for _, sid := range sectorIDs {
+			s := Sector{ActorID: providerID, SectorID: sid}
+
+			var pieceID int64
+			var deadlineIdx sql.NullInt16
+			var scheduledExpiry sql.NullInt64
+			err := db.QueryRowContext(ctx,
+				`SELECT piece_id, lifecycle_id, deadline_idx, scheduled_expiry_epoch,
+				        kib_power, afil_pledge, event_epoch
+				 FROM log_sector_lifecycle
+				 WHERE actor_id = ? AND sector_id = ?
+				 ORDER BY event_epoch DESC LIMIT 1`, providerID, sid,
+			).Scan(&pieceID, &s.LifecycleID, &deadlineIdx, &scheduledExpiry,
+				&s.KibPower, &s.AfilPledge, &s.LifecycleEpoch)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				internalErr(w, "lifecycle fetch failed", err)
+				return
+			}
+			if deadlineIdx.Valid {
+				s.DeadlineIdx = &deadlineIdx.Int16
+			}
+			if scheduledExpiry.Valid {
+				v := scheduledExpiry.Int64
+				s.ScheduledExpiryEpoch = &v
+			}
+
+			var hexDigest string
+			err = db.QueryRowContext(ctx,
+				`SELECT piece_id, piece_hex_digest, piece_log2_size
+				 FROM list_piece_digests WHERE piece_id = ?`, pieceID,
+			).Scan(&s.PieceID, &hexDigest, &s.PieceLog2Size)
+			if err != nil {
+				internalErr(w, "piece fetch failed", err)
+				return
+			}
+			s.PieceCID, err = buildPieceCID(hexDigest)
+			if err != nil {
+				internalErr(w, "build piece CID failed", err)
+				return
+			}
+			s.IsAlive = s.LifecycleID > 0
+
+			if !includeInactive && !s.IsAlive {
+				continue
+			}
+			sectors = append(sectors, s)
+		}
+		writeJSON(w, Page[Sector]{Data: sectors, Limit: limit, Offset: offset})
 	}
 }
 

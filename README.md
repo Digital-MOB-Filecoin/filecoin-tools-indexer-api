@@ -336,9 +336,30 @@ Returns the `curstate_miners` record for a single storage provider.
 
 ---
 
-### GET /providers
+### GET /providers/{provider\_id}/sectors
 
-### GET /miners
+Returns a paginated list of sectors for a given storage provider. Joins with `list_piece_digests` only — no PoSt data.
+
+**Path parameters**
+
+| Param | Type | Description |
+| --- | --- | --- |
+| `provider_id` | `integer` | Storage provider actor ID |
+
+**Query parameters**
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `limit` | `integer` | `30` | Page size, max `100` |
+| `offset` | `integer` | `0` | Zero-based offset |
+| `sector_id` | `integer` | — | Filter to a specific sector number |
+| `include_inactive` | `boolean` | `false` | Include sectors where `lifecycle_id = 0` |
+
+**Response** — `200 OK`, `Page[Sector]`. `proving_state` and `is_proving` are always `0`/`false` for this endpoint.
+
+---
+
+### GET /providers
 
 Returns a paginated list of storage providers from `curstate_miners`, ordered by `actor_id`.
 
