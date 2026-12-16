@@ -1,0 +1,342 @@
+openapi: 3.0.3
+info:
+  title: Filecoin Tools Indexer API
+  description: >
+    Read-only REST API for querying Filecoin storage indexer data —
+    sectors, pieces, and storage providers. All responses are JSON.
+    Monetary fields (afil_*) are attoFIL as decimal strings.
+  version: "1.0"
+
+servers:
+  - url: http://localhost:8080
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+
+  /meta:
+    get:
+      summary: Chain state metadata
+      description: Returns the decoded curstate column from the meta singleton table.
+      operationId: getMeta
+      responses:
+        "200":
+          description: Current chain state object
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /types:
+    get:
+      summary: Lookup tables
+      description: Returns all lookup/type tables — actor types, curstate actor types, and sector lifecycle types.
+      operationId: getTypes
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Types'
+
+  /providers:
+    get:
+      summary: List providers
+      description: Paginated list of storage providers from curstate_miners, ordered by power descending.
+      operationId: listProviders
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageOfCurstateMiner'
+
+  /providers/{provider_id}:
+    get:
+      summary: Get provider
+      description: Returns the curstate_miners record for a single storage provider.
+      operationId: getProvider
+      parameters:
+        - $ref: '#/components/parameters/provider_id'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurstateMiner'
+        "404":
+          description: Provider not found
+
+  /providers/{provider_id}/sectors:
+    get:
+      summary: List sectors for provider
+      description: >
+        Paginated list of sectors for a given provider. Joins only with
+        list_piece_digests — proving_state and is_proving are always 0/false.
+      operationId: listSectorsByProvider
+      parameters:
+        - $ref: '#/components/parameters/provider_id'
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+        - name: sector_id
+          in: query
+          description: Filter to a specific sector number
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/include_inactive'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageOfSector'
+
+  /providers/{provider_id}/sectors/{sector_id}:
+    get:
+      summary: Get sector
+      description: Returns a single sector with provider data. Includes PoSt proving state.
+      operationId: getSector
+      parameters:
+        - $ref: '#/components/parameters/provider_id'
+        - $ref: '#/components/parameters/sector_id_path'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderSectorResponse'
+        "404":
+          description: Sector not found
+
+  /sectors/by-piece/{piece_cid}:
+    get:
+      summary: Search sectors by piece CID
+      description: Returns all sectors across all providers that contain the given piece.
+      operationId: listSectorsByPiece
+      parameters:
+        - name: piece_cid
+          in: path
+          required: true
+          description: "CIDv1 piece CID (e.g. baga6ea4sea...)"
+          schema:
+            type: string
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/offset'
+        - $ref: '#/components/parameters/include_inactive'
+      responses:
+        "200":
+          description: OK — empty array if piece not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PageOfSector'
+
+components:
+  parameters:
+    limit:
+      name: limit
+      in: query
+      description: Page size (default 30, max 100)
+      schema:
+        type: integer
+        default: 30
+        minimum: 1
+        maximum: 100
+    offset:
+      name: offset
+      in: query
+      description: Zero-based offset
+      schema:
+        type: integer
+        default: 0
+        minimum: 0
+    include_inactive:
+      name: include_inactive
+      in: query
+      description: Include sectors where lifecycle_id = 0
+      schema:
+        type: boolean
+        default: false
+    provider_id:
+      name: provider_id
+      in: path
+      required: true
+      description: Storage provider actor ID
+      schema:
+        type: integer
+    sector_id_path:
+      name: sector_id
+      in: path
+      required: true
+      description: Sector number within the provider
+      schema:
+        type: integer
+
+  schemas:
+    Sector:
+      type: object
+      properties:
+        actor_id:
+          type: integer
+        sector_id:
+          type: integer
+        piece_id:
+          type: integer
+          description: Stable ID in list_piece_digests
+        piece_cid:
+          type: string
+          example: baga6ea4seaqkdmwd2ts7nj5yzhiod4vdwtc5nz7yvgymduxd6ss3nr6y5hykdmq
+        piece_log2_size:
+          type: integer
+          description: "log2 of the piece size in bytes (e.g. 35 = 32 GiB)"
+        lifecycle_id:
+          type: integer
+        is_alive:
+          type: boolean
+          description: true when lifecycle_id > 0
+        proving_state:
+          type: integer
+          enum: [-1, 0, 1]
+          description: "1 = proved, 0 = not proved, -1 = skipped/failed"
+        is_proving:
+          type: boolean
+          description: true when proving_state > 0
+        deadline_idx:
+          type: integer
+          nullable: true
+          description: Assigned PoSt deadline (0-47); null if unassigned
+        scheduled_expiry_epoch:
+          type: integer
+          nullable: true
+        kib_power:
+          type: integer
+        afil_pledge:
+          type: string
+          description: attoFIL as decimal string
+        lifecycle_epoch:
+          type: integer
+
+    CurstateMiner:
+      type: object
+      properties:
+        actor_id:
+          type: integer
+        owner_id:
+          type: integer
+        beneficiary_id:
+          type: integer
+        worker_id:
+          type: integer
+        post_cycle_offset_epochs:
+          type: integer
+        sectors_per_f04:
+          type: integer
+        kib_power_per_f04:
+          type: integer
+        afil_precommit:
+          type: string
+        afil_pledge:
+          type: string
+        afil_vesting:
+          type: string
+        afil_fee_debt:
+          type: string
+
+    ProviderSectorResponse:
+      type: object
+      properties:
+        provider:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/CurstateMiner'
+          description: null if provider is not in curstate
+        sector:
+          $ref: '#/components/schemas/Sector'
+
+    ListActorType:
+      type: object
+      properties:
+        actor_type_id:
+          type: integer
+        label:
+          type: string
+
+    CurstateActorType:
+      type: object
+      properties:
+        actor_type_id:
+          type: integer
+        code_hash:
+          type: string
+        singleton_state:
+          nullable: true
+          type: object
+
+    ListSectorLifecycleType:
+      type: object
+      properties:
+        lifecycle_id:
+          type: integer
+        label:
+          type: string
+
+    Types:
+      type: object
+      properties:
+        actor_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListActorType'
+        curstate_actor_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/CurstateActorType'
+        sector_lifecycle_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/ListSectorLifecycleType'
+
+    PageOfSector:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Sector'
+        limit:
+          type: integer
+        offset:
+          type: integer
+
+    PageOfCurstateMiner:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/CurstateMiner'
+        limit:
+          type: integer
+        offset:
+          type: integer
