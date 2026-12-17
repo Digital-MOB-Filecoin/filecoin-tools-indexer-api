@@ -248,6 +248,8 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 		}
 		ctx := r.Context()
 
+		includeInactive := parseIncludeInactive(r)
+
 		// Optional sector_id filter
 		var sectorIDFilter *int64
 		if v := r.URL.Query().Get("sector_id"); v != "" {
@@ -259,17 +261,27 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 			sectorIDFilter = &sid
 		}
 
-		// Paginated distinct sector IDs — PK prefix scan on (actor_id, sector_id, event_epoch)
+		// Paginated sector IDs.
+		// When include_inactive=false (default) filter in SQL so LIMIT/OFFSET only
+		// counts active sectors — avoids the paginate-then-filter bug.
 		var rows *sql.Rows
 		if sectorIDFilter != nil {
 			rows, err = db.QueryContext(ctx,
 				`SELECT DISTINCT sector_id FROM sectors.log_sector_lifecycle
 				 WHERE actor_id = ? AND sector_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
 				providerID, *sectorIDFilter, limit, offset)
+		} else if !includeInactive {
+			rows, err = db.QueryContext(ctx,
+				`SELECT DISTINCT sector_id FROM sectors.log_sector_lifecycle l
+				 WHERE actor_id = ? AND lifecycle_id > 0
+				   AND event_epoch = (SELECT MAX(event_epoch) FROM sectors.log_sector_lifecycle
+				                      WHERE actor_id = ? AND sector_id = l.sector_id)
+				 ORDER BY sector_id desc LIMIT ? OFFSET ?`,
+				providerID, providerID, limit, offset)
 		} else {
 			rows, err = db.QueryContext(ctx,
 				`SELECT DISTINCT sector_id FROM sectors.log_sector_lifecycle
-				 WHERE actor_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
+				 WHERE actor_id = ? ORDER BY sector_id desc LIMIT ? OFFSET ?`,
 				providerID, limit, offset)
 		}
 		if err != nil {
@@ -293,7 +305,6 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 		}
 
 		// For each sector: latest lifecycle event + piece digest (no log_sector_post)
-		includeInactive := parseIncludeInactive(r)
 		sectors := make([]Sector, 0, len(sectorIDs))
 		for _, sid := range sectorIDs {
 			s := Sector{ActorID: providerID, SectorID: sid}
