@@ -6,7 +6,7 @@ services:
     volumes:
       - ${DATA_DIR_MAINNET}:/data
     environment:
-      - DB_PATH=/data/data.sqlite
+      - DB_DIR=/data
     restart: unless-stopped
 
   api-calibration:
@@ -16,5 +16,5 @@ services:
     volumes:
       - ${DATA_DIR_CALIBRATION}:/data
     environment:
-      - DB_PATH=/data/data.sqlite
+      - DB_DIR=/data
     restart: unless-stopped

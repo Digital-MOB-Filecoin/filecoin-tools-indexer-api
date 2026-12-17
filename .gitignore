@@ -3,5 +3,7 @@ identifier.sqlite
 indexer-api
 .env
 
-db.sql
-seed.sql
+
+data/calibnet/
+
+sql/

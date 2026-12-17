@@ -62,7 +62,9 @@ type CurstateMiner struct {
 	OwnerID               int32  `json:"owner_id"`
 	BeneficiaryID         int32  `json:"beneficiary_id"`
 	WorkerID              int32  `json:"worker_id"`
+	SectorLog2Size        int16  `json:"sector_log2_size"`
 	PostCycleOffsetEpochs int16  `json:"post_cycle_offset_epochs"`
+	ConsensusFaultElapsed int32  `json:"consensus_fault_elapsed"`
 	SectorsPerF04         int32  `json:"sectors_per_f04"`
 	KibPowerPerF04        int64  `json:"kib_power_per_f04"`
 	AfilPrecommit         string `json:"afil_precommit"`

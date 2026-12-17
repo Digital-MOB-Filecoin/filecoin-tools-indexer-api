@@ -11,11 +11,12 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/ipfs/go-cid"
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/multiformats/go-multihash"
 )
 
@@ -23,12 +24,29 @@ import (
 var openAPISpec []byte
 
 func main() {
-	dbPath := "./data/calibnet/data.sqlite"
-	if v := os.Getenv("DB_PATH"); v != "" {
-		dbPath = v
+	dbDir := "./data/calibnet"
+	if v := os.Getenv("DB_DIR"); v != "" {
+		dbDir = v
 	}
 
-	db, err := sql.Open("sqlite3", dbPath)
+	sql.Register("sqlite3_multi", &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			for _, a := range []struct{ file, schema string }{
+				{"pieces.sqlite", "pieces"},
+				{"sectors.sqlite", "sectors"},
+			} {
+				path := filepath.Join(dbDir, a.file)
+				if _, err := conn.Exec(
+					fmt.Sprintf(`ATTACH DATABASE '%s' AS '%s'`, path, a.schema), nil,
+				); err != nil {
+					return fmt.Errorf("attach %s: %w", a.file, err)
+				}
+			}
+			return nil
+		},
+	})
+
+	db, err := sql.Open("sqlite3_multi", filepath.Join(dbDir, "main.sqlite"))
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}
@@ -66,7 +84,7 @@ func handleMeta(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var curstate string
 		err := db.QueryRowContext(r.Context(),
-			`SELECT curstate FROM meta ORDER BY singleton_row DESC LIMIT 1`,
+			`SELECT curstate FROM main.meta ORDER BY singleton_row DESC LIMIT 1`,
 		).Scan(&curstate)
 		if err != nil {
 			internalErr(w, "meta query failed", err)
@@ -81,7 +99,7 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 		ctx := r.Context()
 		var out Types
 
-		rows, err := db.QueryContext(ctx, `SELECT actor_type_id, label FROM list_actor_types`)
+		rows, err := db.QueryContext(ctx, `SELECT actor_type_id, label FROM main.list_actor_types`)
 		if err != nil {
 			internalErr(w, "query list_actor_types failed", err)
 			return
@@ -102,7 +120,7 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 		}
 		rows.Close()
 
-		rows, err = db.QueryContext(ctx, `SELECT actor_type_id, code_hash, singleton_state FROM curstate_actor_types`)
+		rows, err = db.QueryContext(ctx, `SELECT actor_type_id, code_hash, singleton_state FROM main.curstate_actor_types`)
 		if err != nil {
 			internalErr(w, "query curstate_actor_types failed", err)
 			return
@@ -128,7 +146,7 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 		}
 		rows.Close()
 
-		rows, err = db.QueryContext(ctx, `SELECT lifecycle_id, label FROM list_sector_lifecycle_types`)
+		rows, err = db.QueryContext(ctx, `SELECT lifecycle_id, label FROM sectors.list_sector_lifecycle_types`)
 		if err != nil {
 			internalErr(w, "query list_sector_lifecycle_types failed", err)
 			return
@@ -155,9 +173,10 @@ func handleTypes(db *sql.DB) http.HandlerFunc {
 func handleProviders(db *sql.DB) http.HandlerFunc {
 	const query = `
 SELECT actor_id, owner_id, beneficiary_id, worker_id,
-       post_cycle_offset_epochs, sectors_per_f04, kib_power_per_f04,
+       sector_log2_size, post_cycle_offset_epochs, consensus_fault_elapsed,
+       sectors_per_f04, kib_power_per_f04,
        afil_precommit, afil_pledge, afil_vesting, afil_fee_debt
-FROM curstate_miners
+FROM main.curstate_miners
 ORDER BY kib_power_per_f04 DESC, actor_id
 LIMIT ? OFFSET ?`
 
@@ -178,7 +197,8 @@ LIMIT ? OFFSET ?`
 			var m CurstateMiner
 			if err := rows.Scan(
 				&m.ActorID, &m.OwnerID, &m.BeneficiaryID, &m.WorkerID,
-				&m.PostCycleOffsetEpochs, &m.SectorsPerF04, &m.KibPowerPerF04,
+				&m.SectorLog2Size, &m.PostCycleOffsetEpochs, &m.ConsensusFaultElapsed,
+				&m.SectorsPerF04, &m.KibPowerPerF04,
 				&m.AfilPrecommit, &m.AfilPledge, &m.AfilVesting, &m.AfilFeeDebt,
 			); err != nil {
 				internalErr(w, "scan failed", err)
@@ -243,12 +263,12 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 		var rows *sql.Rows
 		if sectorIDFilter != nil {
 			rows, err = db.QueryContext(ctx,
-				`SELECT DISTINCT sector_id FROM log_sector_lifecycle
+				`SELECT DISTINCT sector_id FROM sectors.log_sector_lifecycle
 				 WHERE actor_id = ? AND sector_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
 				providerID, *sectorIDFilter, limit, offset)
 		} else {
 			rows, err = db.QueryContext(ctx,
-				`SELECT DISTINCT sector_id FROM log_sector_lifecycle
+				`SELECT DISTINCT sector_id FROM sectors.log_sector_lifecycle
 				 WHERE actor_id = ? ORDER BY sector_id LIMIT ? OFFSET ?`,
 				providerID, limit, offset)
 		}
@@ -279,12 +299,12 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 			s := Sector{ActorID: providerID, SectorID: sid}
 
 			var pieceID int64
-			var deadlineIdx sql.NullInt16
-			var scheduledExpiry sql.NullInt64
+			var deadlineIdx int16
+			var scheduledExpiry int64
 			err := db.QueryRowContext(ctx,
 				`SELECT piece_id, lifecycle_id, deadline_idx, scheduled_expiry_epoch,
 				        kib_power, afil_pledge, event_epoch
-				 FROM log_sector_lifecycle
+				 FROM sectors.log_sector_lifecycle
 				 WHERE actor_id = ? AND sector_id = ?
 				 ORDER BY event_epoch DESC LIMIT 1`, providerID, sid,
 			).Scan(&pieceID, &s.LifecycleID, &deadlineIdx, &scheduledExpiry,
@@ -296,18 +316,15 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 				internalErr(w, "lifecycle fetch failed", err)
 				return
 			}
-			if deadlineIdx.Valid {
-				s.DeadlineIdx = &deadlineIdx.Int16
+			if deadlineIdx >= 0 {
+				s.DeadlineIdx = &deadlineIdx
 			}
-			if scheduledExpiry.Valid {
-				v := scheduledExpiry.Int64
-				s.ScheduledExpiryEpoch = &v
-			}
+			s.ScheduledExpiryEpoch = &scheduledExpiry
 
 			var hexDigest string
 			err = db.QueryRowContext(ctx,
 				`SELECT piece_id, piece_hex_digest, piece_log2_size
-				 FROM list_piece_digests WHERE piece_id = ?`, pieceID,
+				 FROM pieces.list_piece_digests WHERE piece_id = ?`, pieceID,
 			).Scan(&s.PieceID, &hexDigest, &s.PieceLog2Size)
 			if err != nil {
 				internalErr(w, "piece fetch failed", err)
@@ -346,7 +363,7 @@ func handleSectorsByPieceCID(db *sql.DB) http.HandlerFunc {
 		// 1. Resolve hex digest → piece_id (UNIQUE index on piece_hex_digest)
 		var pieceID int64
 		err = db.QueryRowContext(ctx,
-			`SELECT piece_id FROM list_piece_digests WHERE piece_hex_digest = ?`, digest,
+			`SELECT piece_id FROM pieces.list_piece_digests WHERE piece_hex_digest = ?`, digest,
 		).Scan(&pieceID)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSON(w, Page[Sector]{Data: []Sector{}, Limit: limit, Offset: offset})
@@ -357,9 +374,9 @@ func handleSectorsByPieceCID(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
-		// 2. Get paginated (actor_id, sector_id) pairs for this piece (idx_lsl_piece_id)
+		// 2. Get paginated (actor_id, sector_id) pairs for this piece (log_sector_lifecycle_pcid index)
 		rows, err := db.QueryContext(ctx,
-			`SELECT DISTINCT actor_id, sector_id FROM log_sector_lifecycle
+			`SELECT DISTINCT actor_id, sector_id FROM sectors.log_sector_lifecycle
 			 WHERE piece_id = ? ORDER BY actor_id, sector_id LIMIT ? OFFSET ?`,
 			pieceID, limit, offset)
 		if err != nil {
@@ -438,13 +455,15 @@ func handleSectorByProviderAndID(db *sql.DB) http.HandlerFunc {
 func queryMiner(ctx context.Context, db *sql.DB, actorID int64) (*CurstateMiner, error) {
 	row := db.QueryRowContext(ctx, `
 		SELECT actor_id, owner_id, beneficiary_id, worker_id,
-		       post_cycle_offset_epochs, sectors_per_f04, kib_power_per_f04,
+		       sector_log2_size, post_cycle_offset_epochs, consensus_fault_elapsed,
+		       sectors_per_f04, kib_power_per_f04,
 		       afil_precommit, afil_pledge, afil_vesting, afil_fee_debt
-		FROM curstate_miners WHERE actor_id = ?`, actorID)
+		FROM main.curstate_miners WHERE actor_id = ?`, actorID)
 	var m CurstateMiner
 	err := row.Scan(
 		&m.ActorID, &m.OwnerID, &m.BeneficiaryID, &m.WorkerID,
-		&m.PostCycleOffsetEpochs, &m.SectorsPerF04, &m.KibPowerPerF04,
+		&m.SectorLog2Size, &m.PostCycleOffsetEpochs, &m.ConsensusFaultElapsed,
+		&m.SectorsPerF04, &m.KibPowerPerF04,
 		&m.AfilPrecommit, &m.AfilPledge, &m.AfilVesting, &m.AfilFeeDebt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -461,12 +480,12 @@ func fetchSector(ctx context.Context, db *sql.DB, actorID, sectorID int64) (Sect
 
 	// Latest lifecycle event — PK prefix (actor_id, sector_id) + backward scan
 	var pieceID int64
-	var deadlineIdx sql.NullInt16
-	var scheduledExpiry sql.NullInt64
+	var deadlineIdx int16
+	var scheduledExpiry int64
 	err := db.QueryRowContext(ctx,
 		`SELECT piece_id, lifecycle_id, deadline_idx, scheduled_expiry_epoch,
 		        kib_power, afil_pledge, event_epoch
-		 FROM log_sector_lifecycle
+		 FROM sectors.log_sector_lifecycle
 		 WHERE actor_id = ? AND sector_id = ?
 		 ORDER BY event_epoch DESC LIMIT 1`, actorID, sectorID,
 	).Scan(&pieceID, &s.LifecycleID, &deadlineIdx, &scheduledExpiry,
@@ -474,17 +493,15 @@ func fetchSector(ctx context.Context, db *sql.DB, actorID, sectorID int64) (Sect
 	if err != nil {
 		return Sector{}, err
 	}
-	if deadlineIdx.Valid {
-		s.DeadlineIdx = &deadlineIdx.Int16
+	// deadline_idx = -1 means unassigned in the new schema
+	if deadlineIdx >= 0 {
+		s.DeadlineIdx = &deadlineIdx
 	}
-	if scheduledExpiry.Valid {
-		v := scheduledExpiry.Int64
-		s.ScheduledExpiryEpoch = &v
-	}
+	s.ScheduledExpiryEpoch = &scheduledExpiry
 
 	// Latest post event — PK prefix; proving_state defaults to 0 if no rows
 	err = db.QueryRowContext(ctx,
-		`SELECT proving_state FROM log_sector_post
+		`SELECT proving_state FROM sectors.log_sector_post
 		 WHERE actor_id = ? AND sector_id = ?
 		 ORDER BY event_epoch DESC LIMIT 1`, actorID, sectorID,
 	).Scan(&s.ProvingState)
@@ -496,7 +513,7 @@ func fetchSector(ctx context.Context, db *sql.DB, actorID, sectorID int64) (Sect
 	var hexDigest string
 	err = db.QueryRowContext(ctx,
 		`SELECT piece_id, piece_hex_digest, piece_log2_size
-		 FROM list_piece_digests WHERE piece_id = ?`, pieceID,
+		 FROM pieces.list_piece_digests WHERE piece_id = ?`, pieceID,
 	).Scan(&s.PieceID, &hexDigest, &s.PieceLog2Size)
 	if err != nil {
 		return Sector{}, err
