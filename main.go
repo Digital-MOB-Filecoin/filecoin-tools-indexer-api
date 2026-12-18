@@ -353,7 +353,17 @@ func handleSectorsByProvider(db *sql.DB) http.HandlerFunc {
 				internalErr(w, "build piece CID failed", err)
 				return
 			}
+			err = db.QueryRowContext(ctx,
+				`SELECT proving_state FROM sectors.log_sector_post
+				 WHERE actor_id = ? AND sector_id = ?
+				 ORDER BY event_epoch DESC LIMIT 1`, providerID, sid,
+			).Scan(&s.ProvingState)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				internalErr(w, "post fetch failed", err)
+				return
+			}
 			s.IsAlive = s.LifecycleID > 0
+			s.IsProving = s.ProvingState > 0
 
 			if !includeInactive && !s.IsAlive {
 				continue

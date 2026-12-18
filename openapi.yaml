@@ -91,8 +91,8 @@ paths:
     get:
       summary: List sectors for provider
       description: >
-        Paginated list of sectors for a given provider. Joins only with
-        list_piece_digests — proving_state and is_proving are always 0/false.
+        Paginated list of sectors for a given provider. Joins with
+        list_piece_digests and log_sector_post to include proving state.
       operationId: listSectorsByProvider
       parameters:
         - $ref: '#/components/parameters/provider_id'
